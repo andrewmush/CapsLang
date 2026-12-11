@@ -1,0 +1,67 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Compile CapsLang.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:winexe /optimize+ /out:dist\CapsLang.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll CapsLang.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $stage = "dist\package"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item dist\CapsLang.exe, CapsLang.cs, install-elevated.ps1, install-elevated.cmd, uninstall.ps1, README.md, LICENSE -Destination $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\CapsLang-windows.zip" -Force
+
+          $hashes = Get-FileHash dist\CapsLang.exe, dist\CapsLang-windows.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" }
+          $hashes | Out-File -FilePath dist\SHA256SUMS.txt -Encoding ascii
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist\CapsLang.exe dist\CapsLang-windows.zip dist\SHA256SUMS.txt --clobber
+          } else {
+            gh release create $tag dist\CapsLang.exe dist\CapsLang-windows.zip dist\SHA256SUMS.txt --title "CapsLang $tag" --generate-notes
+          }
